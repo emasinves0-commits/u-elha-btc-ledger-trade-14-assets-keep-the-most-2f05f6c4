@@ -1,25 +1,29 @@
-# Patient Breakout Ledger — entry for make.fun bounty
+# Patient Regime Breakout Ledger — entry for make.fun bounty
 # u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4
 # (BTC Ledger: Trade 14 Assets, Keep the Most BTC; harness btc-ledger/v1).
 #
-# Strategy in one paragraph: stay in BTC cash until an asset proves a real
-# trend, then hold a patient basket. An asset becomes buyable when its close
-# breaks the highest close of the last 96 candles (24 hours), or earlier when
-# it closes above its 96-candle EMA with a 48-candle return above 1.5% and a
-# fresh 24-candle high. Each buy spends 25% of total holdings. A position is
-# closed in full when the close breaks the lowest close of the last 40
-# candles, or falls 7% below its highest close since entry. If nothing has
-# traded by step 180, the bot buys 20% of the strongest asset so the entry
-# always has the one filled trade prize eligibility requires. Everything
-# else is a hold: in this market the fee (0.3% per leg) and the score's
-# drawdown multiplier punish churn far more than patience.
+# Strategy in one paragraph: keep the patient breakout discipline, and let
+# exposure follow the market. An asset becomes buyable on a 96-candle
+# breakout or an early trend confirmation (close above the 96-candle EMA,
+# 48-candle return above +1.5%, fresh 24-candle high); in a flat or falling
+# basket the asset must additionally prove a stronger 48-candle return
+# (thresholds scale with realized volatility). Buy size follows the basket
+# regime (40% of holdings in a basket uptrend, 25% flat, 20% falling) and
+# scales inversely with basket volatility. Positions close on a 40-candle
+# breakdown, a volatility-scaled trailing stop (10x the asset's 24-candle
+# volatility, clamped 4-12%, tightened late in the window), a basket-crash
+# flatten, or a portfolio drawdown guard. If nothing has traded by step
+# 180, the bot buys 20% of the strongest asset so the entry always has the
+# one filled trade prize eligibility requires. The score multiplies final
+# BTC by (1 - worst drawdown), so the design risks most when the market
+# rises calmly and least when it falls or whipsaws.
 #
 # Protocol (agent-fun/btc-ledger/v1): one JSON candle per line on stdin,
 # exactly one JSON decision per line on stdout, answered before the next
 # line is read. Prices are integer strings in pBTC per whole unit. The bot
 # mirrors its own account (fills land at the next candle's open) with exact
-# integer arithmetic; only the EMA and return gauges use floats, and both
-# are pure functions of the closes seen, so two runs agree byte for byte.
+# integer arithmetic; EMA/return/volatility gauges are pure functions of
+# the closes seen, so two runs agree byte for byte.
 
 import json
 import math
@@ -28,14 +32,27 @@ import sys
 STEP_MS = 15 * 60_000
 START_PBTC = 10**12
 QTY_PER_UNIT = 10**12
-ENTRY_N = 96          # breakout lookback (candles)
-EXIT_N = 40           # breakdown lookback (candles)
-ALLOC_PCT = 25        # percent of total holdings per buy
-STOP = 0.07           # trailing stop from the position's peak close
-EMA_SPAN = 96
-EARLY_RET = 0.015     # 48-candle return needed for an early (pre-breakout) entry
-EARLY_HIGH_N = 24     # fresh-high lookback for an early entry
-FALLBACK_STEP = 180   # buy something by here if nothing has traded yet
+UNIVERSE = ("ETH", "SOL", "RAY")
+ENTRY_N = 96
+EXIT_N = 40
+ALLOC_TREND = 40
+ALLOC_MID = 25
+ALLOC_CHOP = 20
+TREND_THR = 0.015
+VOL_REF = 0.0045
+STOP_MULT = 10.0
+STOP_MIN = 0.04
+STOP_MAX = 0.12
+LATE_STEP = 252
+LATE_STOP_FRAC = 0.7
+CRASH12 = -0.04
+DD_GUARD = 0.06
+DD_LOCKOUT = 12
+FALLBACK_STEP = 180
+EARLY_RET = 0.015
+CHOP_RET = 0.02
+DEEP_DOWN = -0.03
+DEEP_RET = 0.04
 HOLD = {"action": "hold"}
 
 
@@ -53,10 +70,12 @@ class Bot:
         self.qty = {}
         self.latest = {}
         self.closes = {}
-        self.pending = []  # [asset, side, amount, decided_step]
+        self.pending = []
         self.peak_close = {}
         self.t0 = None
         self.trades = 0
+        self.peak_eq = START_PBTC
+        self.lockout_until = -1
 
     def equity(self):
         total = self.btc
@@ -66,7 +85,6 @@ class Bot:
         return total
 
     def _apply_fills(self, asset, open_price, step):
-        """Fill this asset's orders decided last step at this candle's open."""
         still = []
         for order in self.pending:
             o_asset, side, amount, decided = order
@@ -87,11 +105,9 @@ class Bot:
                         self.peak_close.pop(asset, None)
             elif decided >= step - 1:
                 still.append(order)
-            # older orders missed their fill step (no candle): rejected, drop
         self.pending = still
 
     def _order(self, step, asset, side, pct):
-        """Mirror the engine's sizing; return True when the order is sent."""
         want = self.equity() * pct // 100
         if side == "buy":
             waiting = sum(amt for _, s, amt, _ in self.pending if s == "buy")
@@ -109,17 +125,51 @@ class Bot:
         self.pending.append([asset, "sell", min(q, left), step])
         return True
 
-    def _ema(self, closes):
-        alpha = 2.0 / (EMA_SPAN + 1)
+    def _ema(self, closes, span=96):
+        alpha = 2.0 / (span + 1)
         ema = float(closes[0])
         for c in closes[1:]:
             ema = alpha * c + (1 - alpha) * ema
         return ema
 
-    def _ret48(self, closes):
-        if len(closes) <= 48:
+    def _ret(self, asset, look):
+        closes = self.closes.get(asset, [])
+        if len(closes) <= look:
             return None
-        return closes[-1] / closes[-49] - 1.0
+        return closes[-1] / closes[-look - 1] - 1.0
+
+    def _basket_ret(self, look):
+        rs = [self._ret(a, look) for a in UNIVERSE if self._ret(a, look) is not None]
+        return sum(rs) / len(rs) if rs else 0.0
+
+    def _basket_vol(self, look=24):
+        rs = []
+        for a in UNIVERSE:
+            closes = self.closes.get(a, [])
+            if len(closes) > look:
+                rs += [math.log(closes[i] / closes[i - 1]) for i in range(len(closes) - look, len(closes))]
+        if not rs:
+            return VOL_REF
+        return (sum(r * r for r in rs) / len(rs)) ** 0.5 or VOL_REF
+
+    def _asset_vol(self, asset, look=24):
+        closes = self.closes.get(asset, [])
+        if len(closes) <= look:
+            return VOL_REF
+        rs = [math.log(closes[i] / closes[i - 1]) for i in range(len(closes) - look, len(closes))]
+        return (sum(r * r for r in rs) / len(rs)) ** 0.5 or VOL_REF
+
+    def _stop_now(self, asset, step):
+        s = max(STOP_MIN, min(STOP_MAX, STOP_MULT * self._asset_vol(asset)))
+        if step >= LATE_STEP:
+            s *= LATE_STOP_FRAC
+        return s
+
+    def _alloc_now(self):
+        b = self._basket_ret(48)
+        base = ALLOC_TREND if b > TREND_THR else (ALLOC_MID if b >= 0 else ALLOC_CHOP)
+        scale = min(1.2, VOL_REF / self._basket_vol())
+        return max(20, min(60, int(round(base * scale))))
 
     def decide(self, line):
         try:
@@ -130,7 +180,7 @@ class Bot:
             return HOLD
         asset, t = c.get("asset"), c.get("t")
         open_s, close_s = c.get("open"), c.get("close")
-        if not isinstance(asset, str) or type(t) is not int:
+        if asset not in UNIVERSE or type(t) is not int:
             return HOLD
         if not (isinstance(open_s, str) and open_s.isascii() and open_s.isdigit()):
             return HOLD
@@ -151,44 +201,62 @@ class Bot:
         closes = self.closes.setdefault(asset, [])
         closes.append(close_p)
         held = self.qty.get(asset, 0) > 0
+        if held and close_p > self.peak_close.get(asset, close_p):
+            self.peak_close[asset] = close_p
+        eq = self.equity()
+        if eq > self.peak_eq:
+            self.peak_eq = eq
+        dd = 1.0 - eq / self.peak_eq
+        if dd > DD_GUARD and step > self.lockout_until:
+            self.lockout_until = step + DD_LOCKOUT
         if held:
-            peak = self.peak_close.get(asset, close_p)
-            if close_p > peak:
-                self.peak_close[asset] = close_p
-                peak = close_p
-            # trailing stop: a 7% fall from the peak close ends the trade
-            if close_p < peak * (1 - STOP):
+            if self._basket_ret(12) < CRASH12:
                 if self._order(step, asset, "sell", 100):
                     return {"action": "sell", "pct": 100}
                 return HOLD
-            # breakdown: close under the lowest close of the last 40 candles
+            if close_p < self.peak_close.get(asset, close_p) * (1 - self._stop_now(asset, step)):
+                if self._order(step, asset, "sell", 100):
+                    return {"action": "sell", "pct": 100}
+                return HOLD
             if len(closes) > EXIT_N and close_p <= min(closes[-EXIT_N - 1:-1]):
                 if self._order(step, asset, "sell", 100):
                     return {"action": "sell", "pct": 100}
                 return HOLD
+            if dd > DD_GUARD:
+                if self._order(step, asset, "sell", 100):
+                    return {"action": "sell", "pct": 100}
             return HOLD
-        # entries, only once a full 96-candle history exists: a breakout of
-        # the 96-candle high, or an early trend confirmation (close above
-        # the 96-candle EMA, 48-candle return over 1.5%, fresh 24-candle high)
+        if step <= self.lockout_until:
+            return HOLD
         if len(closes) > ENTRY_N:
+            sig = False
             if close_p >= max(closes[-ENTRY_N - 1:-1]):
-                if self._order(step, asset, "buy", ALLOC_PCT):
-                    return {"action": "buy", "pct": ALLOC_PCT}
+                sig = True
+            else:
+                r = self._ret(asset, 48)
+                if r is not None and r > EARLY_RET and close_p > self._ema(closes) and close_p >= max(closes[-25:-1]):
+                    sig = True
+            if sig:
+                b = self._basket_ret(48)
+                vs = self._basket_vol() / VOL_REF
+                if b < DEEP_DOWN * vs:
+                    r = self._ret(asset, 48)
+                    if not (r is not None and r > DEEP_RET * vs):
+                        return HOLD
+                elif abs(b) < TREND_THR * vs:
+                    r = self._ret(asset, 48)
+                    if not (r is not None and r > CHOP_RET * vs):
+                        return HOLD
+                alloc = self._alloc_now()
+                if self._order(step, asset, "buy", alloc):
+                    return {"action": "buy", "pct": alloc}
                 return HOLD
-            r48 = self._ret48(closes)
-            if (r48 is not None and r48 > EARLY_RET and close_p > self._ema(closes)
-                    and close_p >= max(closes[-EARLY_HIGH_N - 1:-1])):
-                if self._order(step, asset, "buy", ALLOC_PCT):
-                    return {"action": "buy", "pct": ALLOC_PCT}
-                return HOLD
-        # prize eligibility needs one filled trade: force one late if needed
         if step >= FALLBACK_STEP and self.trades == 0 and not self.pending:
             best, best_r = None, None
-            for x, xs in self.closes.items():
-                if len(xs) > 48:
-                    r = xs[-1] / xs[-49] - 1.0
-                    if best_r is None or r > best_r:
-                        best, best_r = x, r
+            for x in UNIVERSE:
+                r = self._ret(x, 48)
+                if r is not None and (best_r is None or r > best_r):
+                    best, best_r = x, r
             if best == asset and self._order(step, asset, "buy", 20):
                 return {"action": "buy", "pct": 20}
         return HOLD
